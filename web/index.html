@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#05120e">
+<title>Private chat</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+
+<div id="door">
+  <header class="top">
+    <img class="forest" src="/forest.webp" width="1100" height="733" alt="" fetchpriority="high">
+    <div class="wrap">
+      <img class="letters" src="/secure.svg" width="1056" height="250" alt="">
+      <h1>Talk <em>privately</em>.</h1>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <p class="notice" id="notice" role="status" hidden></p>
+    <noscript><p class="notice">This page needs JavaScript. In Tor Browser, click the shield, open Settings and choose Standard, then reload.</p></noscript>
+
+    <form id="signin" hidden>
+      <h2>Open your chats</h2>
+      <p class="hint" id="closed" hidden>New here? You need an invite link. Open it and you'll make your account there.</p>
+      <label for="in-user">Username</label>
+      <input id="in-user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="24" required>
+      <label for="in-pass">Passphrase</label>
+      <input id="in-pass" name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="100" required>
+      <label class="tick"><input type="checkbox" data-shows="in-pass"> Show passphrase</label>
+      <p class="problem" role="alert"></p>
+      <button class="btn main">Open my chats</button>
+      <button class="btn" type="button" id="make" hidden>Make an account</button>
+      <p class="hint">Your chats aren't saved on this device, so you sign in each time.</p>
+    </form>
+
+    <form id="signup" hidden>
+      <h2>Make your account</h2>
+      <label for="up-user">Choose a username</label>
+      <input id="up-user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="24" aria-describedby="up-user-hint" required>
+      <p class="hint" id="up-user-hint">3 to 24 lowercase letters, numbers or hyphens. Friends use it to add you.</p>
+      <h3>Your passphrase</h3>
+      <p class="phrase" id="phrase"></p>
+      <button class="btn" type="button" id="copy">Copy passphrase</button>
+      <p class="said" id="copied" role="status"></p>
+      <p class="hint">Save it in a password manager or write it down. It's the only way into your account, and nobody can reset it.</p>
+      <label for="up-pass">Type or paste it to check you've saved it</label>
+      <input id="up-pass" name="password" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="100" required>
+      <label class="tick"><input type="checkbox" data-shows="up-pass"> Show passphrase</label>
+      <p class="problem" role="alert"></p>
+      <button class="btn main">Make my account</button>
+      <p class="hint"><button class="link" type="button" id="have">I already have an account</button></p>
+    </form>
+    <p class="hint" id="route" hidden>You're not using Tor, so Cloudflare, which carries this page, can see your IP address and username. It can't read your messages. <a href="https://www.torproject.org/download/" rel="noreferrer">Tor Browser</a> hides your IP address.</p>
+  </main>
+
+  <footer class="wrap">
+    Photo: <a href="https://commons.wikimedia.org/wiki/File:Prey_Lang_Forest_Aerial.jpg" rel="noreferrer">Prey Lang Community Network</a>, <a href="https://creativecommons.org/licenses/by/2.5" rel="noreferrer">CC BY 2.5</a>, darkened.
+  </footer>
+</div>
+
+<div id="app" hidden>
+  <p id="offline" role="status" hidden>Reconnecting. Anything you write will send when you're back online.</p>
+  <nav id="people" aria-label="People">
+    <h2 id="me"></h2>
+    <form id="add">
+      <label for="add-user">Add someone by username</label>
+      <div class="row">
+        <input id="add-user" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="24" required>
+        <button class="btn">Add</button>
+      </div>
+      <p class="problem" role="alert"></p>
+    </form>
+    <ul id="list"></ul>
+    <p class="hint" id="nobody">No chats yet. Add a friend above, or give them your username so they can add you.</p>
+    <div class="row ends">
+      <button class="btn" id="signout">Sign out</button>
+      <button class="btn" id="leave">Delete account</button>
+    </div>
+  </nav>
+
+  <main id="chat" hidden>
+    <header>
+      <button class="btn" id="back">Back</button>
+      <h1 id="who"></h1>
+      <button class="btn" id="details">Details</button>
+    </header>
+    <div id="banner" hidden><p></p><button class="btn"></button></div>
+    <div id="log" role="log" aria-label="Messages" tabindex="0"><p class="hint">Messages disappear after 7 days.</p></div>
+    <form id="compose">
+      <label for="text"></label>
+      <div class="row">
+        <textarea id="text" rows="1" maxlength="4000" required></textarea>
+        <button class="btn main">Send</button>
+      </div>
+      <p class="problem" role="alert"></p>
+    </form>
+  </main>
+  <p id="pick" class="hint">Choose a chat to read it here.</p>
+</div>
+
+<dialog id="person" aria-labelledby="person-title">
+  <h2 id="person-title"></h2>
+  <p id="person-why"></p>
+  <p class="code" id="code"></p>
+  <p class="said" id="person-state"></p>
+  <div class="row">
+    <button class="btn main" id="match"></button>
+    <button class="btn" id="clear">Delete chat</button>
+    <button class="btn" id="block">Block</button>
+    <button class="btn" data-close>Close</button>
+  </div>
+</dialog>
+
+<dialog id="sure" aria-labelledby="sure-title">
+  <h2 id="sure-title"></h2>
+  <p id="sure-text"></p>
+  <div class="row">
+    <button class="btn danger" id="sure-yes"></button>
+    <button class="btn" data-close>Cancel</button>
+  </div>
+</dialog>
+
+</body>
+</html>

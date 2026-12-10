@@ -1,0 +1,25 @@
+[package]
+name = "secure-chat-crypto"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vodozemac = "=0.12.0"
+argon2 = "=0.6.0"
+getrandom = "0.4"
+chacha20poly1305 = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

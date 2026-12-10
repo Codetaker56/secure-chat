@@ -1,0 +1,52 @@
+[Unit]
+Description=Private chat
+
+[Service]
+ExecStart=/usr/bin/node --no-warnings --max-old-space-size=384 /opt/secure-chat/server.mjs
+Environment=NODE_ENV=production WEB=/run/secure-chat/web.sock ADMIN=/run/secure-chat/admin.sock DB=/var/lib/secure-chat/chat.db
+EnvironmentFile=/etc/secure-chat.env
+Restart=always
+RestartSec=2
+# Never log.
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+# Its own throwaway user, and no network at all: Tor and the tunnel hand it requests through a local socket,
+# so it couldn't phone anywhere if it were broken into.
+DynamicUser=yes
+StateDirectory=secure-chat
+StateDirectoryMode=0700
+RuntimeDirectory=secure-chat
+RuntimeDirectoryMode=0711
+UMask=0077
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+TasksMax=64
+MemoryMax=700M
+
+[Install]
+WantedBy=multi-user.target

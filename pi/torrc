@@ -1,0 +1,6 @@
+# Only job: hand visitors of the onion address to the chat. Not a relay, not a proxy.
+SocksPort 0
+Log err file /dev/null
+AvoidDiskWrites 1
+HiddenServiceDir /var/lib/tor/secure-chat/
+HiddenServicePort 80 unix:/run/secure-chat/web.sock

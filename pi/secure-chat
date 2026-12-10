@@ -1,0 +1,5 @@
+#!/bin/sh
+# secure-chat invite | list | remove NAME   (root only)
+[ "$(id -u)" = 0 ] || { echo "Run this as root: sudo secure-chat $*"; exit 1; }
+case "$2" in *[!a-z0-9-]*) echo "Usernames are lowercase letters, numbers and hyphens."; exit 1;; esac
+exec curl -sS --unix-socket /run/secure-chat/admin.sock "http://chat/$1/$2"

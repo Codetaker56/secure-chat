@@ -1,0 +1,8 @@
+crypto/target/
+__pycache__/
+antislop-gate.md
+*.db
+*.env
+.claude/
+.wrangler/
+node_modules/
