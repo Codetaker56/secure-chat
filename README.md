@@ -18,7 +18,7 @@ End-to-end encrypted one-to-one text chat in a web page, for running on a small 
 |---|---|
 | Someone who steals the server's disk | Sees usernames, public keys and locked blobs. No messages, contacts or times. |
 | Whoever runs the server | Can see who is messaging whom while it happens. Can't read messages, **unless they change the page** to send them your words. That is the basic weakness of any encryption in a web page. |
-| Cloudflare or another proxy, if you use one | Sees IP addresses, usernames and when people are on, and could change the page in the same way. The onion address avoids this. |
+| Cloudflare or another proxy, if you use one | Sees everything the server sees: IP addresses, usernames, when people are on, and who is messaging whom. It also sees the key that signs you in, so it could sign in as you and get your locked blob or delete your account. It can't unlock the blob or read messages, **unless it changes the page**. The onion address skips it. |
 | Someone pretending to be your friend | Compare the safety codes under Details. If a friend's keys ever change, sending stops until you say it's fine. |
 | Strangers | Can find out whether a username exists and write to it. They get ten messages until you answer, can't tell whether you've seen them, and can be blocked. |
 
@@ -73,7 +73,7 @@ ingress:
 
 - cloudflared writes a log line, with the time, whenever a connection drops. `pi/tunnel-no-log.conf` is a systemd drop-in that throws those lines away.
 - Visitors who come through Tor are sent on to the onion address.
-- The sign-in page tells people that Cloudflare can see their IP address and username. If you use something else, change that line in `web/index.html`.
+- The sign-in page tells people what Cloudflare can see. If you use something else, change that line in `web/index.html`.
 
 ## Tests
 

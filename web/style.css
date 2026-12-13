@@ -64,7 +64,9 @@ label{display:block;font-weight:500}
 #door h3{font-size:1.0625rem;letter-spacing:0;margin:24px 0 8px}
 #door form>label:not(.tick){margin:18px 0 6px}
 #door form>.btn.main{width:100%;min-height:52px;margin-top:14px}
-#make{width:100%;min-height:52px;margin-top:10px}
+#make,#in-key{width:100%;min-height:52px;margin-top:10px}
+#in-second label{margin:18px 0 6px}
+#in-second .hint{margin-top:6px}
 #door form>.hint{margin-top:10px}
 #door .problem{margin-top:6px}
 .phrase{font-family:var(--mono);font-size:1.2rem;line-height:1.6;padding:12px 0;margin-bottom:14px;border-block:1px solid var(--border);color:var(--sky);-webkit-user-select:all;user-select:all}
@@ -123,6 +125,22 @@ dialog h2{font-size:1.4rem;margin-bottom:10px}
 dialog p{color:var(--sub)}
 dialog .row{margin-top:20px}
 .code{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;gap:6px;margin-top:16px;padding:14px 0;border-block:1px solid var(--border);font-family:var(--mono);font-size:1.15rem;color:var(--text)}
+#safety h3{font-size:1.15rem;margin:28px 0 8px}
+#safety h4{font-size:1rem;font-weight:600;margin:24px 0 8px}
+#qr+p{margin-top:8px}
+#safety p+p.typed{margin-top:2px}
+#safety p+p,#safety p+.btn,#safety ul+.btn{margin-top:12px}
+#safety .said,#safety .problem{margin-top:10px}
+#safety .problem{color:var(--warn)}
+#safety a{display:inline-block;padding:10px 0;color:var(--sky);text-underline-offset:3px}
+#safety a:hover{color:var(--text)}
+#safety-note{padding:12px 14px;border:1px solid var(--border);border-radius:14px;background:var(--surface);color:var(--text)}
+#safety section>.btn[hidden]+.btn{margin-top:12px}
+#codes label{margin:20px 0 6px}
+#keys{list-style:none;margin-top:8px}
+#keys li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--border-soft)}
+#qr{display:block;width:min(220px,100%);height:auto;border-radius:6px;background:#fff;color:#000}
+.typed{font-family:var(--mono);font-size:1.05rem;line-height:1.6;color:var(--text)!important;overflow-wrap:anywhere;-webkit-user-select:all;user-select:all}
 
 @media (min-width:760px){
   #app{grid-template-columns:320px minmax(0,1fr)}

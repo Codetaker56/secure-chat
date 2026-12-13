@@ -47,6 +47,8 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 TasksMax=64
 MemoryMax=700M
+# Never in a swap file. Needs memory cgroups, which Raspberry Pi OS switches off: see the README.
+MemorySwapMax=0
 
 [Install]
 WantedBy=multi-user.target

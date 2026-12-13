@@ -32,56 +32,152 @@ export async function loadCrypto(wasm) {
   };
 }
 
-const random = n => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(n))));
+const to64 = bytes => { let s = ''; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); };
+const from64 = s => Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+const randomBytes = n => crypto.getRandomValues(new Uint8Array(n));
+const random = n => to64(randomBytes(n));
+const base32 = bytes => Array.from(bytes, b => b.toString(2).padStart(8, '0')).join('').match(/.{5}/g).map(b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[parseInt(b, 2)]).join('');
 // Six words from 2048 is 66 bits, too many to guess even with a copy of the locked account.
 export const newPassphrase = () => Array.from(crypto.getRandomValues(new Uint16Array(6)), n => words[n % 2048]).join(' ');
-export const cleanPassphrase = s => s.toLowerCase().trim().split(/[\s-]+/).join(' ');
+// Six words from the list are forgiven capitals, hyphens and spaces. Anything else is someone's own password, taken as typed.
+export const cleanPassphrase = s => {
+  const six = s.toLowerCase().trim().split(/[\s-]+/);
+  return six.length === 6 && six.every(w => words.includes(w)) ? six.join(' ') : s.normalize('NFC');
+};
+export const MIN_OWN = 12;
+// Why a password of their own won't do, or nothing. The server only ever sees a key made from it, so this can only be checked here.
+export const weak = (user, s) => s.length < MIN_OWN ? `Use at least ${MIN_OWN} characters.`
+  : new Set(s.toLowerCase()).size < 5 ? 'Too repetitive. Mix in more different characters.'
+  : s.toLowerCase().includes(user) ? "Don't put your username in it." : '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 export class ApiError extends Error { constructor(status, code) { super(code); this.status = status; } }
-class Replaced extends Error {}
+class Ended extends Error {}
+
+// Everything goes through here, locked to a key only the server has, on top of HTTPS. Whoever carries the traffic can't read
+// names, contacts or the sign-in key, and every request looks alike. `site` is the server's own key, which came with the page.
+export class Tunnel {
+  #c; #base; #site; #key; #size = 32 * 1024;
+  constructor(c, base, site) { this.#c = c; this.#base = base; this.#site = site; }
+  async #post(path, body, signal) {
+    const r = await fetch(this.#base + path, { method: 'POST', body, signal, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { 'content-type': 'application/octet-stream' } });
+    // Nothing that arrives outside the lock is believed, beyond "that didn't work".
+    if (!r.ok) throw new ApiError(503, (await r.json().catch(() => ({}))).error === 'key' ? 'key' : 'server');
+    return r;
+  }
+  async #ask(call, body, token, signal) {
+    for (let tries = 0; ; tries++) {
+      if (!this.#key) {
+        const nonce = random(32), { key, sig } = await (await this.#post('/api/key', nonce, signal)).json();
+        this.#c('tunnel_check', { site: this.#site, nonce, key, sig });
+        this.#key = key;
+      }
+      const used = this.#key;
+      const { body: sealed, answer, size } = this.#c('tunnel_seal', { key: used, text: JSON.stringify({ call, body, token }), min: this.#size });
+      this.#size = size; // once one has been big, they all are, so looking someone up never stands out from sending
+      try { return [await this.#post('/api/ask', from64(sealed), signal), answer]; }
+      catch (e) {
+        if (!(e instanceof ApiError) || e.message !== 'key' || tries === 2) throw e;
+        if (this.#key === used) this.#key = undefined; // the server changes its key every few minutes
+      }
+    }
+  }
+  async call(call, body, token) { return this.#read(...await this.#ask(call, body, token, AbortSignal.timeout(120_000))); }
+  async #read(r, answer) {
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    const { status, out } = JSON.parse(this.#c('answer_open', { answer, nonce: to64(bytes.subarray(0, 32)), n: 0, last: true, body: to64(bytes.subarray(32)) }).text);
+    if (status !== 200) throw new ApiError(status, out.error);
+    return out;
+  }
+  // Events as they come. Each has its number locked in, so one that's missing, repeated or moved stops it.
+  async *stream(token, signal) {
+    const [r, answer] = await this.#ask('stream', {}, token, signal);
+    if (!r.headers.get('content-type')?.startsWith('text/event-stream')) return this.#read(r, answer); // refused
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '', nonce, n = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      text += value;
+      const lines = text.split('\n\n');
+      text = lines.pop();
+      const events = [];
+      for (const l of lines) {
+        if (!l.startsWith('data: ')) continue;
+        if (!nonce) nonce = l.slice(6);
+        else events.push(JSON.parse(this.#c('answer_open', { answer, nonce, n: n++, last: false, body: l.slice(6) }).text));
+      }
+      yield events;
+    }
+  }
+}
+
+// ---- passkeys ----
+// A passkey signs in, and also gives a secret of its own (the "prf" extension) that unlocks the account. Devices that can't
+// give that secret can't be used. The input is the same for everyone, because we don't know who it is until after they've signed in.
+const SECRET = { prf: { eval: { first: new TextEncoder().encode('secure-chat/passkey-input/1') } } };
+async function usePasskey(challenge, id) {
+  const p = await navigator.credentials.get({ publicKey: {
+    challenge: from64(challenge), rpId: location.hostname, userVerification: 'required', extensions: SECRET,
+    allowCredentials: id ? [{ type: 'public-key', id: from64(id) }] : [],
+  } });
+  const prf = p.getClientExtensionResults().prf?.results?.first, { clientDataJSON, authenticatorData, signature } = p.response;
+  if (!prf) throw new ApiError(400, 'prf');
+  return { prf: to64(prf), proof: { id: p.id, data: to64(clientDataJSON), auth: to64(authenticatorData), sig: to64(signature) } };
+}
 
 export class Chat {
-  status = 'online'; // online, offline, elsewhere, removed, closed
-  #base; #fresh; #c; #keys; #token; #tag; #changed; #abort;
+  status = 'online'; // online, offline, elsewhere, removed, ended, closed
+  #net; #fresh; #c; #key; #token; #tag; #changed; #abort;
   #ack = []; #send = []; #newKeys = null; #dirty = false; #flushing = null; #held = []; #work = Promise.resolve();
-  #next; #loads = 0; #heard = 0;
+  #heard = 0;
   #full = new Map(); // people the server has no more room for -> { wait, timer }. Their messages hold back, in order, until it has.
 
-  static async open(fresh, { base = '', changed = () => {} } = {}) {
+  static async open(fresh, { base = '', site, changed = () => {} } = {}) {
     const chat = new Chat();
-    chat.#base = base; chat.#fresh = fresh; chat.#changed = changed; chat.#c = await fresh();
+    chat.#fresh = fresh; chat.#changed = changed; chat.#c = await fresh();
+    chat.#net = new Tunnel(chat.#c, base, site);
     return chat;
   }
 
   // ---- account ----
   async #unlock(user, passphrase) {
     // Own instance, so the 64 MB this needs can be given back afterwards.
-    this.#keys = (await this.#fresh())('keys', { user, passphrase: cleanPassphrase(passphrase) });
+    const { login, vault } = (await this.#fresh())('keys', { user, passphrase: cleanPassphrase(passphrase) });
+    this.#key = vault;
+    return login;
   }
   async signUp(invite, user, passphrase) {
-    await this.#unlock(user, passphrase);
+    const login = await this.#unlock(user, passphrase);
     const { account, ...id } = this.#c('new_account', { user });
     const k = this.#c('more_keys', { account, user, count: 50, fallback: true });
     this.state = { v: 1, account: k.account, id: { user, ...id }, peers: [], log: [] };
     this.#tag = random(16);
-    const r = await this.#post('signup', { invite: invite || undefined, user, login: this.#keys.login, id, fallback: k.fallback, otks: k.otks, vault: this.#seal(), tag: this.#tag });
+    const r = await this.#net.call('signup', { invite: invite || undefined, user, login, id, fallback: k.fallback, otks: k.otks, vault: this.#seal(), tag: this.#tag });
     this.#token = r.token;
     this.#stream();
   }
-  async signIn(user, passphrase) {
-    await this.#unlock(user, passphrase);
-    this.#load(await this.#post('login', { user, login: this.#keys.login }), user);
+  // True if a recovery code was used, which turned 2FA off.
+  async signIn(user, passphrase, code) {
+    const login = await this.#unlock(user, passphrase);
+    const r = await this.#net.call('login', { user, login, code });
+    this.#load(r, user);
+    this.#stream();
+    return r.recovered;
+  }
+  async signInWithPasskey() {
+    const { challenge } = await this.#net.call('challenge', {});
+    const { prf, proof } = await usePasskey(challenge);
+    const r = await this.#net.call('passkey', proof);
+    this.#key = this.#c('passkey_unlock', { prf, user: r.user, locked: r.locked }).key;
+    this.#load(r, r.user);
     this.#stream();
   }
-  #seal() { return this.#c('seal', { key: this.#keys.vault, user: this.state.id.user, text: JSON.stringify(this.state) }).sealed; }
+  #seal() { return this.#c('seal', { key: this.#key, user: this.state.id.user, text: JSON.stringify(this.state) }).sealed; }
   #load(r, user) {
-    const state = JSON.parse(this.#c('open', { key: this.#keys.vault, user, sealed: r.vault }).text);
+    const state = JSON.parse(this.#c('open', { key: this.#key, user, sealed: r.vault }).text);
     if (state.v !== 1 || state.id.user !== user) throw new Error('not this account');
-    this.state = state; this.#loads++; this.#full.clear();
-    this.#token = r.token; this.#tag = r.tag;
-    this.#ack = []; this.#send = []; this.#held = []; this.#newKeys = null; this.#dirty = false;
-    this.#topUp(r);
+    this.state = state; this.#token = r.token; this.#tag = r.tag;
     this.#prune();
   }
   #topUp({ otks, fallback }) {
@@ -89,6 +185,7 @@ export class Chat {
     const k = this.#c('more_keys', { account: this.state.account, user: this.state.id.user, count: 50, fallback });
     this.state.account = k.account;
     this.#newKeys = { otks: k.otks, fallback: fallback ? k.fallback : undefined };
+    this.#flush();
   }
   #prune() {
     const old = Date.now() - KEEP, { state } = this, drop = new Set();
@@ -101,89 +198,45 @@ export class Chat {
   }
 
   // ---- server ----
-  async #post(call, body) {
-    const r = await fetch(`${this.#base}/api/${call}`, {
-      method: 'POST', body: JSON.stringify(body), cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
-      headers: { 'content-type': 'application/json', ...(this.#token && { authorization: `Bearer ${this.#token}` }) },
-      signal: AbortSignal.timeout(120_000),
-    });
-    const out = await r.json().catch(() => ({}));
-    if (!r.ok) throw new ApiError(r.status, out.error ?? 'server');
-    return out;
-  }
   // Keeps trying through dropped connections and server restarts.
   async #call(call, body) {
-    const loads = this.#loads;
     for (let wait = 1000; ; wait = Math.min(wait * 2, 15_000)) {
-      if (this.#stopped || this.#loads !== loads) throw new Replaced();
-      const used = this.#token;
-      try { const r = await this.#post(call, body); this.#say('online'); return r; }
+      if (this.#stopped) throw new Ended();
+      try { const r = await this.#net.call(call, body, this.#token); this.#say('online'); return r; }
       catch (e) {
-        const code = e instanceof ApiError ? e.message : 'network';
-        if (code === 'token' || code === 'stale') { await this.#again(code === 'token' ? used : this.#token); continue; }
+        if (e instanceof ApiError && (e.message === 'token' || e.message === 'stale')) { this.#stop('ended'); throw new Ended(); }
         if (e instanceof ApiError && e.status < 500) throw e;
         this.#say('offline');
         await sleep(wait);
       }
     }
   }
-  #renewing = null;
-  // `used` is the token that was refused. If it has been replaced since, trying again is enough: signing in twice would kick ourselves out.
-  #again(used) {
-    if (this.#token && this.#token !== used) return;
-    return this.#renewing ??= (async () => {
-      try {
-        const token = this.#token;
-        this.#token = undefined;
-        let r;
-        try { r = await this.#post('login', { user: this.state.id.user, login: this.#keys.login }); }
-        catch (e) {
-          this.#token = token;
-          if (e instanceof ApiError && e.status === 401) { this.#stop('removed'); throw new Replaced(); }
-          this.#say('offline'); await sleep(2000); return;
-        }
-        // Same version as ours, or the save we were waiting on: carry on. Otherwise it was used somewhere else since.
-        if (r.tag === this.#tag || (this.#next && r.tag === this.#next)) { this.#token = r.token; this.#topUp(r); return; }
-        this.#load(r, this.state.id.user);
-        this.#changed();
-        throw new Replaced();
-      } finally { this.#renewing = null; }
-    })();
-  }
-  get #stopped() { return ['elsewhere', 'removed', 'closed'].includes(this.status); }
+  get #stopped() { return ['elsewhere', 'removed', 'ended', 'closed'].includes(this.status); }
   #say(status) { if (!this.#stopped && this.status !== status) { this.status = status; this.#changed(); } }
-  #stop(status) { this.#say(status); this.#abort?.abort(); this.#keys = null; }
+  #stop(status) { this.#say(status); this.#abort?.abort(); this.#key = null; }
 
   async #stream() {
     for (let wait = 1000; !this.#stopped; wait = Math.min(wait * 2, 15_000)) {
+      this.#abort = new AbortController();
+      let quiet, again = false;
+      const alive = () => { this.#heard = Date.now(); clearTimeout(quiet); quiet = setTimeout(() => this.#abort.abort(), 60_000); };
       try {
-        this.#abort = new AbortController();
-        const used = this.#token;
-        const r = await fetch(`${this.#base}/api/stream`, { headers: { authorization: `Bearer ${used}` }, cache: 'no-store', credentials: 'omit', signal: this.#abort.signal });
-        if (r.status === 401) { await this.#again(used)?.catch(() => {}); continue; }
-        if (!r.ok) throw new Error();
-        this.#say('online');
-        wait = 1000;
-        this.#resend();
-        const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-        let text = '', quiet;
-        const alive = () => { this.#heard = Date.now(); clearTimeout(quiet); quiet = setTimeout(() => this.#abort.abort(), 60_000); };
-        try {
-          for (;;) {
-            alive();
-            const { done, value } = await reader.read();
-            if (done) break;
-            text += value;
-            const lines = text.split('\n\n');
-            text = lines.pop();
-            const events = lines.filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
-            if (events.some(e => e.elsewhere)) return this.#stop('elsewhere');
-            const messages = events.map(e => e.message).filter(Boolean);
-            if (messages.length) this.#do(() => this.#receive(messages));
+        alive();
+        for await (const events of this.#net.stream(this.#token, this.#abort.signal)) {
+          alive();
+          for (const e of events) {
+            if (e.elsewhere) return this.#stop('elsewhere');
+            if (e.removed) return this.#stop('removed');
+            if (e.again) again = true; // the server is changing its keys
+            if (e.ready) { this.#say('online'); wait = 1000; this.#do(() => this.#topUp(e.ready)).catch(() => {}); this.#resend(); }
           }
-        } finally { clearTimeout(quiet); }
-      } catch {}
+          const messages = events.map(e => e.message).filter(Boolean);
+          if (messages.length) this.#do(() => this.#receive(messages)).catch(() => {});
+        }
+      } catch (e) { if (e instanceof ApiError && e.message === 'token') return this.#stop('ended'); }
+      finally { clearTimeout(quiet); }
       if (this.#stopped) return;
+      if (again) continue;
       this.#say('offline');
       await sleep(wait);
     }
@@ -193,8 +246,8 @@ export class Chat {
 
   // One job at a time, so no two ever work from the same encryption state.
   #do(job) {
-    const run = this.#work.then(() => { if (this.#stopped) throw new Replaced(); return job(); });
-    this.#work = run.catch(e => { if (!(e instanceof Replaced) && !(e instanceof ApiError)) console.error(e); });
+    const run = this.#work.then(() => { if (this.#stopped) throw new Ended(); return job(); });
+    this.#work = run.catch(e => { if (!(e instanceof Ended) && !(e instanceof ApiError)) console.error(e); });
     return run;
   }
   // Saves the locked account and sends what goes with it in one request.
@@ -208,7 +261,6 @@ export class Chat {
           while (n < this.#send.length && n < 400 && (size += this.#send[n].body.length) < BATCH) n++;
           const body = { tag: this.#tag, next: random(16), vault: this.#seal(), ack: this.#ack.splice(0, 400), send: this.#send.splice(0, Math.max(n, 1)), ...this.#newKeys };
           this.#newKeys = null; this.#dirty = false;
-          this.#next = body.next;
           const { sent } = await this.#call('sync', body);
           this.#tag = body.next;
           const full = new Set(), tried = new Set();
@@ -223,7 +275,7 @@ export class Chat {
           for (const user of tried) if (!full.has(user) && this.#full.delete(user)) this.#resend(user);
           this.#changed();
         }
-      } catch (e) { if (!(e instanceof Replaced)) console.error(e); }
+      } catch (e) { if (!(e instanceof Ended)) console.error(e); }
       finally { this.#flushing = null; }
     })();
   }
@@ -237,10 +289,10 @@ export class Chat {
     this.#flush();
   }
   #later(user) {
-    const last = this.#full.get(user), wait = Math.min((last?.wait ?? 500) * 2, 300_000), loads = this.#loads;
+    const last = this.#full.get(user), wait = Math.min((last?.wait ?? 500) * 2, 300_000);
     clearTimeout(last?.timer);
     this.#send = this.#send.filter(m => m.to !== user);
-    this.#full.set(user, { wait, timer: setTimeout(() => { if (!this.#stopped && this.#loads === loads) this.#resend(user); }, wait) });
+    this.#full.set(user, { wait, timer: setTimeout(() => { if (!this.#stopped) this.#resend(user); }, wait) });
   }
 
   // ---- people ----
@@ -340,7 +392,7 @@ export class Chat {
       if (!p) {
         if (!NAME.test(m.from) || this.state.peers.filter(x => !x.known && !x.blocked && !x.hidden).length >= STRANGERS) { this.#ack.push(m.id); continue; }
         try { p = this.#pin(m.from, await this.#lookUp(m.from)); }
-        catch (e) { if (e instanceof Replaced) throw e; this.#ack.push(m.id); continue; }
+        catch (e) { if (e instanceof Ended) throw e; this.#ack.push(m.id); continue; }
       }
       if (p.blocked) { this.#ack.push(m.id); continue; }
       if (p.seen.includes(m.id)) { this.#ack.push(m.id); if (!p.changed) got(p, m.id); continue; }
@@ -355,7 +407,7 @@ export class Chat {
         const { id: me } = this.state;
         if (inner.id !== m.id || inner.from !== p.user || inner.to !== me.user || inner.fromKey !== p.id.ed || inner.toKey !== me.ed) throw new Error('not meant for this chat');
       } catch {
-        if (await this.#recheck(p).catch(e => { if (e instanceof Replaced) throw e; })) { this.#held.push(m); continue; }
+        if (await this.#recheck(p).catch(e => { if (e instanceof Ended) throw e; })) { this.#held.push(m); continue; }
         inner = { k: 'bad' };
       }
       this.#ack.push(m.id);
@@ -370,16 +422,57 @@ export class Chat {
         if (ok) got(p, m.id);
       }
     }
-    for (const [p, ids] of receipts) await this.#encrypt(p, { k: 'r', ids }).catch(e => { if (e instanceof Replaced) throw e; });
+    for (const [p, ids] of receipts) await this.#encrypt(p, { k: 'r', ids }).catch(e => { if (e instanceof Ended) throw e; });
     this.#prune();
     this.#flush();
+  }
+
+  // ---- security ----
+  // Two lines for 2FA: what the authenticator app needs, and what to keep in case it's lost.
+  static newCodes() { return { secret: randomBytes(20), recovery: base32(randomBytes(15)).match(/.{4}/g).join('-') }; }
+  // The label has no username in it, because authenticator apps often copy their list to a cloud account.
+  codeLink(secret) { const link = `otpauth://totp/Private%20chat?secret=${base32(secret)}&issuer=Private%20chat`; return { link, typed: base32(secret).match(/.{4}/g).join(' '), qr: this.#c('qr', { text: link }).lines }; }
+  async security() {
+    const r = await this.#call('security', {}), names = this.state.passkeys ?? {};
+    return { codes: r.codes, passkeys: r.passkeys.map(id => ({ id, added: names[id] })) };
+  }
+  codesOn({ secret, recovery }, code) { return this.#call('codesOn', { secret: to64(secret), recovery: recovery.replaceAll('-', ''), code }); }
+  codesOff() { return this.#call('codesOff', {}); }
+  // Two steps, each from its own click, because Safari wants one for each time it asks for a fingerprint.
+  async makePasskey() {
+    const { passkeys } = await this.security();
+    const day = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }), name = `Private chat, added ${day}`;
+    const p = await navigator.credentials.create({ publicKey: {
+      rp: { id: location.hostname, name: 'Private chat' },
+      user: { id: randomBytes(32), name, displayName: name }, // no username: devices show this, and copy it to a cloud account
+      challenge: randomBytes(32), // nothing to check yet: trying the passkey out, next, is what proves it
+      pubKeyCredParams: [-7, -8, -257].map(alg => ({ type: 'public-key', alg })),
+      authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+      excludeCredentials: passkeys.map(k => ({ type: 'public-key', id: from64(k.id) })),
+      attestation: 'none', extensions: { prf: {} },
+    } });
+    if (p.getClientExtensionResults().prf?.enabled === false) throw new ApiError(400, 'prf');
+    return { id: p.id, spki: to64(p.response.getPublicKey()) };
+  }
+  async keepPasskey({ id, spki }) {
+    const { challenge } = await this.#call('challenge', {});
+    const { prf, proof } = await usePasskey(challenge, id);
+    const { locked } = this.#c('passkey_lock', { prf, user: this.state.id.user, key: this.#key });
+    await this.#call('passkeyAdd', { ...proof, spki, locked });
+    this.state.passkeys = { ...this.state.passkeys, [id]: Date.now() };
+    this.#dirty = true; this.#flush();
+  }
+  async dropPasskey(id) {
+    await this.#call('passkeyRemove', { id });
+    if (this.state.passkeys) delete this.state.passkeys[id];
+    this.#dirty = true; this.#flush();
   }
 
   // ---- leaving ----
   async settled() { await this.#work; await this.#flushing; }
   async signOut() {
     await Promise.race([this.settled(), sleep(5000)]);
-    await this.#post('logout', {}).catch(() => {});
+    await this.#net.call('logout', {}, this.#token).catch(() => {});
     this.#stop('closed');
     this.state = null;
   }

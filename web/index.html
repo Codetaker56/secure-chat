@@ -30,11 +30,17 @@
       <p class="hint" id="closed" hidden>New here? You need an invite link. Open it and you'll make your account there.</p>
       <label for="in-user">Username</label>
       <input id="in-user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="24" required>
-      <label for="in-pass">Passphrase</label>
+      <label for="in-pass">Passphrase or password</label>
       <input id="in-pass" name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="100" required>
-      <label class="tick"><input type="checkbox" data-shows="in-pass"> Show passphrase</label>
+      <label class="tick"><input type="checkbox" data-shows="in-pass"> Show it</label>
+      <div id="in-second" hidden>
+        <label for="in-code">2FA code</label>
+        <input id="in-code" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="40" aria-describedby="in-code-hint">
+        <p class="hint" id="in-code-hint">The 6 digits in your authenticator app. If you've lost it, type your recovery code instead. That also turns 2FA off.</p>
+      </div>
       <p class="problem" role="alert"></p>
       <button class="btn main">Open my chats</button>
+      <button class="btn" type="button" id="in-key" hidden>Use a passkey</button>
       <button class="btn" type="button" id="make" hidden>Make an account</button>
       <p class="hint">Your chats aren't saved on this device, so you sign in each time.</p>
     </form>
@@ -44,19 +50,27 @@
       <label for="up-user">Choose a username</label>
       <input id="up-user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="24" aria-describedby="up-user-hint" required>
       <p class="hint" id="up-user-hint">3 to 24 lowercase letters, numbers or hyphens. Friends use it to add you.</p>
+      <label class="tick"><input type="checkbox" id="own"> Choose my own password instead</label>
+      <div id="mine" hidden>
+        <label for="up-own">Your password</label>
+        <input id="up-own" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="100" aria-describedby="up-own-hint">
+        <p class="hint" id="up-own-hint">At least 12 characters. It's the only way into your account, and nobody can reset it. A weak one can be guessed by anyone who gets a copy of the server, so several unrelated words beat a short clever one.</p>
+      </div>
+      <div id="given">
       <h3>Your passphrase</h3>
       <p class="phrase" id="phrase"></p>
       <button class="btn" type="button" id="copy">Copy passphrase</button>
       <p class="said" id="copied" role="status"></p>
       <p class="hint">Save it in a password manager or write it down. It's the only way into your account, and nobody can reset it.</p>
-      <label for="up-pass">Type or paste it to check you've saved it</label>
+      </div>
+      <label for="up-pass" id="up-again">Type or paste it to check you've saved it</label>
       <input id="up-pass" name="password" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="100" required>
-      <label class="tick"><input type="checkbox" data-shows="up-pass"> Show passphrase</label>
+      <label class="tick"><input type="checkbox" data-shows="up-own up-pass"> Show it</label>
       <p class="problem" role="alert"></p>
       <button class="btn main">Make my account</button>
       <p class="hint"><button class="link" type="button" id="have">I already have an account</button></p>
     </form>
-    <p class="hint" id="route" hidden>You're not using Tor, so Cloudflare, which carries this page, can see your IP address and username. It can't read your messages. <a href="https://www.torproject.org/download/" rel="noreferrer">Tor Browser</a> hides your IP address.</p>
+    <p class="hint" id="route" hidden>You're not using Tor, so this page reaches you through Cloudflare. It can see your IP address and when something is sent. It can't see names or messages, unless it changes this page. <a href="https://www.torproject.org/download/" rel="noreferrer">Tor Browser</a> skips Cloudflare and hides your IP address.</p>
   </main>
 
   <footer class="wrap">
@@ -80,6 +94,7 @@
     <p class="hint" id="nobody">No chats yet. Add a friend above, or give them your username so they can add you.</p>
     <div class="row ends">
       <button class="btn" id="signout">Sign out</button>
+      <button class="btn" id="security">Security</button>
       <button class="btn" id="leave">Delete account</button>
     </div>
   </nav>
@@ -115,6 +130,49 @@
     <button class="btn" id="block">Block</button>
     <button class="btn" data-close>Close</button>
   </div>
+</dialog>
+
+<dialog id="safety" aria-labelledby="safety-title">
+  <h2 id="safety-title">Security</h2>
+  <p id="safety-note" role="status" hidden></p>
+  <p class="problem" id="safety-problem" role="alert"></p>
+
+  <section>
+    <h3>Passkeys</h3>
+    <p>Sign in with your fingerprint, face, PIN or a security key instead of typing your passphrase. A fake copy of this site can't use it.</p>
+    <p id="key-trace">Your device keeps the passkey, and may copy it to your Apple, Google or Microsoft account. It shows this site's name, not your username. If nobody should know you use this chat, don't make one.</p>
+    <p id="key-none" hidden></p>
+    <ul id="keys"></ul>
+    <button class="btn" id="key-add">Add a passkey</button>
+  </section>
+
+  <section>
+    <h3>2FA</h3>
+    <p id="codes-state"></p>
+    <button class="btn" id="codes-start">Turn on 2FA</button>
+    <button class="btn" id="codes-off">Turn off 2FA</button>
+    <form id="codes" hidden>
+      <h4>Scan this with an authenticator app</h4>
+      <svg id="qr" role="img" aria-label="QR code for your authenticator app"></svg>
+      <p><a id="codes-link">Open the app on this device instead</a></p>
+      <p>Or type this into the app:</p>
+      <p class="typed" id="codes-typed"></p>
+      <h4>Save your recovery code</h4>
+      <p class="typed" id="codes-recovery"></p>
+      <button class="btn" type="button" id="codes-copy">Copy recovery code</button>
+      <p class="said" id="codes-copied" role="status"></p>
+      <p>It's the way in if you lose the app. It works once, and you won't see it again.</p>
+      <label for="codes-try">Type the 6 digits from your app</label>
+      <input id="codes-try" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required>
+      <p class="problem" role="alert"></p>
+      <div class="row">
+        <button class="btn main">Turn on</button>
+        <button class="btn" type="button" id="codes-stop">Cancel</button>
+      </div>
+    </form>
+  </section>
+
+  <div class="row"><button class="btn" data-close>Close</button></div>
 </dialog>
 
 <dialog id="sure" aria-labelledby="sure-title">

@@ -1,12 +1,13 @@
 """The real page in real browsers: two throwaway people sign up, talk, block and leave. Needs: pip install playwright
+Chromium also gets a pretend fingerprint reader, to try passkeys on sites that have them (not over Tor, and locally only on http://localhost).
 
-  python test/browsers.py http://127.0.0.1:8810          a local copy started with OPEN=1 (one in Chromium, one in Firefox)
+  python test/browsers.py http://localhost:8810          a local copy started with OPEN=1 (one in Chromium, one in Firefox)
   python test/browsers.py https://chat.example.org       a live site, also checks the files arrive unchanged
   python test/browsers.py http://....onion --tor TOR     through Tor, both in Firefox. TOR is the tor program, for example Tor Browser's
 
 --quiet SECONDS leaves both pages alone that long, then checks messages still arrive. --shots FOLDER saves screenshots.
 """
-import argparse, gzip, hashlib, secrets, subprocess, tempfile, time, urllib.request
+import argparse, base64, gzip, hashlib, hmac, secrets, subprocess, tempfile, time, urllib.request
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -32,7 +33,10 @@ else:
     print("files changed on the way:", wrong or "none", "| scripts in the page:", get("/").count(b"<script"))
 
 # Our own wrong passphrase, fonts Tor Browser hides, and a domain that forwards Tor visitors to the onion address.
-EXPECTED = ("status of 401", "Request for font", "bounce tracker")
+EXPECTED = ("Request for font", "bounce tracker")
+def code(typed, step=0):  # what an authenticator app would show
+    h = hmac.new(base64.b32decode(typed.replace(" ", "")), int(time.time() // 30 + step).to_bytes(8, "big"), "sha1").digest()
+    return f"{(int.from_bytes(h[h[19] & 15:][:4], 'big') & 0x7fffffff) % 10**6:06}"
 def check(what, ok):
     print("PASS" if ok else "FAIL", what); assert ok, what
 
@@ -44,7 +48,7 @@ try:
                 "privacy.resistFingerprinting": True, "dom.securecontext.allowlist_onions": True, "dom.security.https_only_mode": False})
             browsers = [b, b]
         else: browsers = [p.chromium.launch(), p.firefox.launch(**fox)]
-        said, people, tag = [], [], secrets.token_hex(2)
+        said, people, phrases, tag = [], [], [], secrets.token_hex(2)
         names = [f"zz-{tag}-a", f"zz-{tag}-b"]
         for name, browser, size in zip(names, browsers, [(1100, 780), (390, 800)]):
             x = browser.new_context(viewport={"width": size[0], "height": size[1]}).new_page()
@@ -57,7 +61,7 @@ try:
             check(f"{name}: {x.url.split('/')[2][:24]} says who can see the address: {not onion}", x.locator("#route").is_visible() != onion)
             x.screenshot(path=str(shots / f"signin_{name[-1]}.png"), full_page=True)
             x.get_by_role("button", name="Make an account").click()
-            x.locator("#up-user").fill(name); x.locator("#up-pass").fill(x.locator("#phrase").inner_text())
+            phrases.append(x.locator("#phrase").inner_text()); x.locator("#up-user").fill(name); x.locator("#up-pass").fill(phrases[-1])
             t = time.time(); x.get_by_role("button", name="Make my account").click(); x.locator("#app").wait_for(timeout=60000)
             print(f"     account made in {time.time() - t:.1f}s")
             people.append(x)
@@ -81,15 +85,80 @@ try:
             check("safety codes match", codes[0] == codes[1])
             check("nothing saved in the browser", all(x.evaluate("async () => [localStorage.length, sessionStorage.length, document.cookie, (await indexedDB.databases()).length].join()") == "0,0,,0" for x in people))
             if arg.quiet:
-                count = lambda: [x.evaluate("performance.getEntriesByType('resource').filter(e => e.name.endsWith('/stream')).length") for x in people]
+                count = lambda: [x.evaluate("performance.getEntriesByType('resource').filter(e => e.name.endsWith('/api/ask')).length") for x in people]
                 before = count(); a.wait_for_timeout(arg.quiet * 1000)
                 print(f"     reconnected during {arg.quiet} quiet seconds: {count() != before}")
                 print("     then a message took", send(a, b, "still here"), "and back", send(b, a, "me too"))
             for x, n in zip(people, "ab"): x.screenshot(path=str(shots / f"chat_{n}.png"))
+
+            # ---- 2FA, in the second browser ----
+            def sign_out(x):
+                if x.locator("#back").is_visible(): x.locator("#back").click()
+                x.locator("#signout").click(); x.locator("#signin").wait_for(timeout=60000)
+            if b.locator("#back").is_visible(): b.locator("#back").click()
+            b.locator("#security").click(); b.locator("#codes-start").click(timeout=40000)
+            typed, recovery = b.locator("#codes-typed").inner_text(), b.locator("#codes-recovery").inner_text()
+            b.locator("#qr").screenshot(path=str(shots / "qr.png")); b.screenshot(path=str(shots / "codes.png"))
+            b.locator("#codes-try").fill("000000" if code(typed) != "000000" else "111111"); b.locator("#codes").get_by_role("button", name="Turn on").click()
+            b.get_by_text("That code isn't right").wait_for(timeout=40000)
+            b.locator("#codes-try").fill(code(typed)); b.locator("#codes").get_by_role("button", name="Turn on").click()
+            b.locator("#codes-off").wait_for(timeout=40000)
+            check("the 2FA secret is gone from the page", typed.split()[0] not in b.content() and recovery not in b.content())
+            b.locator("#safety").get_by_role("button", name="Close").click(); sign_out(b)
+            def passphrase(x, name, phrase, second=None):
+                x.locator("#in-user").fill(name); x.locator("#in-pass").fill(phrase)
+                if second: x.locator("#in-code").fill(second)
+                x.get_by_role("button", name="Open my chats").click()
+            passphrase(b, names[1], phrases[1]); b.locator("#in-code").wait_for(timeout=60000)
+            check("2FA: the passphrase alone isn't enough", b.locator("#app").is_hidden()); b.screenshot(path=str(shots / "ask_code.png"), full_page=True)
+            passphrase(b, names[1], phrases[1], code(typed, 1)); b.locator("#app").wait_for(timeout=60000)
+            b.locator("#list button").click(); b.locator(".msg", has_text="first").wait_for()
+            sign_out(b); passphrase(b, names[1], phrases[1], None); b.locator("#in-code").wait_for(timeout=60000)
+            passphrase(b, names[1], phrases[1], recovery); b.get_by_text("2FA is off now").wait_for(timeout=60000)
+            b.screenshot(path=str(shots / "recovered.png")); b.locator("#safety").get_by_role("button", name="Close").click()
+            check("2FA: code and recovery code both work", True)
+            b.locator("#list button").click()
+
+            # ---- passkeys, in Chromium ----
+            if a.locator("#back").is_visible(): a.locator("#back").click()
+            a.locator("#security").click(); a.locator("#codes-start").wait_for(timeout=40000)
+            if tor or not site.startswith(("https://", "http://localhost")): check("no passkeys here, and it says so", a.locator("#key-add").is_hidden() and a.locator("#key-none").is_visible())
+            else:
+                cdp = a.context.new_cdp_session(a); cdp.send("WebAuthn.enable")
+                device = lambda prf: cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {"protocol": "ctap2", "ctap2Version": "ctap2_1", "transport": "internal", "hasResidentKey": True, "hasUserVerification": True, "isUserVerified": True, "hasPrf": prf, "automaticPresenceSimulation": True}})["authenticatorId"]
+                poor = device(False); a.locator("#key-add").click(); a.get_by_text("can't unlock your chats").wait_for(timeout=40000)
+                check("a passkey that can't unlock is refused", a.locator("#keys li").count() == 0); a.screenshot(path=str(shots / "passkey_refused.png"))
+                cdp.send("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": poor}); good = device(True)
+                add = lambda: (a.locator("#key-add").click(), a.get_by_role("button", name="One more step").click(timeout=40000), a.locator("#keys li").wait_for(timeout=40000))
+                add()
+                held = cdp.send("WebAuthn.getCredentials", {"authenticatorId": good})["credentials"]
+                check("the device isn't told the username", len(held) == 1 and names[0] not in str(held)); a.screenshot(path=str(shots / "passkeys.png"))
+                a.locator("#safety").get_by_role("button", name="Close").click(); sign_out(a)
+                t = time.time(); a.get_by_role("button", name="Use a passkey").click(); a.locator("#app").wait_for(timeout=60000); print(f"     opened with a passkey in {time.time() - t:.1f}s")
+                a.locator("#list button").click(); a.locator(".msg", has_text="reply").wait_for()
+                check("a passkey opens the account, chats and all", True); send(a, b, "by passkey")
+                a.locator("#security").click(); a.locator("#keys button").click(timeout=40000); a.locator("#sure-yes").click(); a.locator("#keys li").wait_for(state="detached", timeout=40000)
+                a.locator("#safety").get_by_role("button", name="Close").click(); sign_out(a)
+                a.get_by_role("button", name="Use a passkey").click(); a.get_by_text("That passkey isn't for an account here").wait_for(timeout=60000)
+                check("a removed passkey doesn't", a.locator("#app").is_hidden())
+                cdp.send("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": good}); good = device(True)
+                passphrase(a, names[0], phrases[0]); a.locator("#app").wait_for(timeout=60000); a.locator("#security").click(); add()
+                a.locator("#safety").get_by_role("button", name="Close").click(); sign_out(a)
+                cdp.send("WebAuthn.setUserVerified", {"authenticatorId": good, "isUserVerified": False})
+                a.get_by_role("button", name="Use a passkey").click(); a.get_by_text("cancelled or ran out of time").wait_for(timeout=90000)
+                check("a wrong fingerprint doesn't", a.locator("#app").is_hidden())
+                passphrase(a, names[0], phrases[0]); a.locator("#app").wait_for(timeout=60000)
+            if a.locator("#safety").is_visible(): a.locator("#safety").get_by_role("button", name="Close").click()
+            a.locator("#list button").click()
+
             b.get_by_role("button", name="Details").click(); b.locator("#block").click(); b.locator("#sure-yes").click()
             check("a blocked chat is gone", b.locator("#list button").count() == 0)
             a.locator("#text").fill("hello?"); a.keyboard.press("Enter"); b.wait_for_timeout(4000)
             check("and stays gone", b.locator("#list button").count() == 0)
+        except Exception as e:
+            print('FAIL', str(e)[:400])
+            for x, n in zip(people, 'ab'): x.screenshot(path=str(shots / f'stopped_{n}.png'))
+            raise
         finally:
             for x in people:
                 if x.locator("#back").is_visible(): x.locator("#back").click()

@@ -3,8 +3,9 @@
 //! state to the server locked, in the same request as the message it belongs to,
 //! so a crash can never make it reuse a message key.
 
-use chacha20poly1305::XChaCha20Poly1305;
+use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable, kdf::HkdfSha256, kem::XWing};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
@@ -31,6 +32,15 @@ enum Call {
     Keys { user: String, passphrase: String },
     Seal { key: String, user: String, text: String },
     Open { key: String, user: String, sealed: String },
+    PasskeyLock { prf: String, user: String, key: String },
+    PasskeyUnlock { prf: String, user: String, locked: String },
+    TunnelKey {},
+    TunnelCheck { site: String, nonce: String, key: String, sig: String },
+    TunnelSeal { key: String, text: String, min: usize },
+    TunnelOpen { private: String, body: String },
+    AnswerSeal { answer: String, nonce: String, n: u64, last: bool, text: String, min: usize },
+    AnswerOpen { answer: String, nonce: String, n: u64, last: bool, body: String },
+    Qr { text: String },
 }
 
 #[derive(Deserialize)]
@@ -73,7 +83,7 @@ fn signed(account: &Account, user: &str, key: Curve25519PublicKey) -> SignedKey 
 }
 
 // Argon2id, 64 MiB, 3 passes. The salt is the username, so signing in from a new
-// browser needs nothing from the server. Passphrases are always generated.
+// browser needs nothing from the server. Passphrases are generated unless someone picks their own.
 fn stretch(user: &str, passphrase: &str) -> Res<[u8; 32]> {
     let mut out = [0u8; 32];
     let params = argon2::Params::new(64 * 1024, 3, 1, Some(32)).map_err(err)?;
@@ -89,6 +99,62 @@ fn cipher(key: &str) -> Res<XChaCha20Poly1305> {
 }
 fn vault_label(user: &str) -> String {
     format!("secure-chat/vault/1|{user}")
+}
+fn passkey_label(user: &str) -> String {
+    format!("secure-chat/passkey/1|{user}")
+}
+fn lock(key: &str, label: &str, msg: &[u8]) -> Res<String> {
+    let mut out = [0u8; 24].to_vec();
+    getrandom::fill(&mut out).map_err(err)?;
+    let nonce: [u8; 24] = out[..].try_into().map_err(err)?;
+    out.extend(cipher(key)?.encrypt(&nonce.into(), Payload { msg, aad: label.as_bytes() }).map_err(err)?);
+    Ok(base64_encode(out))
+}
+fn unlock(key: &str, label: &str, sealed: &str) -> Res<Vec<u8>> {
+    let sealed = base64_decode(sealed).map_err(err)?;
+    let (nonce, msg) = sealed.split_first_chunk::<24>().ok_or("too short")?;
+    cipher(key)?.decrypt(&(*nonce).into(), Payload { msg, aad: label.as_bytes() }).map_err(err)
+}
+// What a passkey's secret output is turned into before it locks anything.
+fn passkey_key(prf: &str) -> Res<String> {
+    let prf = base64_decode(prf).map_err(err)?;
+    if prf.len() != 32 {
+        return Err("wrong length".into());
+    }
+    let mut k = [0u8; 32];
+    hkdf::Hkdf::<Sha256>::new(None, &prf).expand(b"secure-chat/passkey-key/1", &mut k).map_err(err)?;
+    Ok(base64_encode(k))
+}
+
+// ---- the tunnel ----
+// The same construction as Oblivious HTTP (RFC 9458), with the streaming form from draft-ietf-ohai-chunked-ohttp:
+// HPKE to the server's short-lived key, and answers under a key only the two ends can work out. The key exchange is
+// X-Wing (X25519 and ML-KEM-768 together), so traffic recorded today needs both broken. The wire format is our own.
+type Channel = hpke::aead::ChaCha20Poly1305;
+const TUNNEL: &[u8] = b"secure-chat/tunnel/1";
+const ENC: usize = 1120;
+
+fn tunnel_key_text(nonce: &str, key: &str) -> String {
+    format!("secure-chat/tunnel-key/1|{nonce}|{key}")
+}
+fn answer_cipher(answer: &str, nonce: &str, n: u64) -> Res<(ChaCha20Poly1305, [u8; 12])> {
+    let (answer, nonce) = (base64_decode(answer).map_err(err)?, base64_decode(nonce).map_err(err)?);
+    if answer.len() != ENC + 32 || nonce.len() != 32 {
+        return Err("wrong length".into());
+    }
+    let (enc, secret) = answer.split_at(ENC);
+    let kdf = hkdf::Hkdf::<Sha256>::new(Some(&[enc, &nonce].concat()), secret);
+    let (mut key, mut iv) = ([0u8; 32], [0u8; 12]);
+    kdf.expand(b"key", &mut key).map_err(err)?;
+    kdf.expand(b"nonce", &mut iv).map_err(err)?;
+    for (a, b) in iv[4..].iter_mut().zip(n.to_be_bytes()) {
+        *a ^= b;
+    }
+    Ok((ChaCha20Poly1305::new_from_slice(&key).map_err(err)?, iv))
+}
+// Marks the end, so an answer can't be cut short unnoticed.
+fn final_mark(last: bool) -> &'static [u8] {
+    if last { b"final" } else { b"" }
 }
 
 // Hide length: pad to `min` bytes, then to each doubling of that.
@@ -208,21 +274,62 @@ fn run(call: Call) -> Res<Value> {
             json!({ "login": derive(b"secure-chat/login/1")?, "vault": derive(b"secure-chat/vault-key/1")? })
         }
         Call::Seal { key, user, text } => {
-            let mut out = [0u8; 24].to_vec();
-            getrandom::fill(&mut out).map_err(err)?;
-            let nonce: [u8; 24] = out[..].try_into().map_err(err)?;
-            let msg = pad(&text, 16 * 1024);
-            let label = vault_label(&user);
-            let payload = Payload { msg: &msg, aad: label.as_bytes() };
-            out.extend(cipher(&key)?.encrypt(&nonce.into(), payload).map_err(err)?);
-            json!({ "sealed": base64_encode(out) })
+            json!({ "sealed": lock(&key, &vault_label(&user), &pad(&text, 16 * 1024))? })
         }
         Call::Open { key, user, sealed } => {
-            let sealed = base64_decode(sealed).map_err(err)?;
-            let (nonce, msg) = sealed.split_first_chunk::<24>().ok_or("too short")?;
-            let label = vault_label(&user);
-            let payload = Payload { msg, aad: label.as_bytes() };
-            json!({ "text": unpad(cipher(&key)?.decrypt(&(*nonce).into(), payload).map_err(err)?)? })
+            json!({ "text": unpad(unlock(&key, &vault_label(&user), &sealed)?)? })
+        }
+        // A passkey holds its own copy of the key that unlocks the account.
+        Call::PasskeyLock { prf, user, key } => {
+            json!({ "locked": lock(&passkey_key(&prf)?, &passkey_label(&user), &base64_decode(key).map_err(err)?)? })
+        }
+        Call::PasskeyUnlock { prf, user, locked } => {
+            json!({ "key": base64_encode(unlock(&passkey_key(&prf)?, &passkey_label(&user), &locked)?) })
+        }
+        Call::TunnelKey {} => {
+            let (private, key) = XWing::gen_keypair();
+            json!({ "private": base64_encode(private.to_bytes()), "key": base64_encode(key.to_bytes()) })
+        }
+        // `site` came with the page. Only its owner can vouch for a tunnel key, and only for the nonce we just made up.
+        Call::TunnelCheck { site, nonce, key, sig } => {
+            verify(&site, &tunnel_key_text(&nonce, &key), &sig)?;
+            json!({})
+        }
+        Call::TunnelSeal { key, text, min } => {
+            let key = <XWing as hpke::Kem>::PublicKey::from_bytes(&base64_decode(key).map_err(err)?).map_err(err)?;
+            let (enc, mut ctx) = hpke::setup_sender::<Channel, HkdfSha256, XWing>(&OpModeS::Base, &key, TUNNEL).map_err(err)?;
+            let (mut body, mut secret) = (enc.to_bytes().to_vec(), [0u8; 32]);
+            ctx.export(b"secure-chat/answer/1", &mut secret).map_err(err)?;
+            let answer = base64_encode([&body[..], &secret].concat());
+            let text = pad(&text, min);
+            body.extend(ctx.seal(&text, b"").map_err(err)?);
+            json!({ "body": base64_encode(body), "answer": answer, "size": text.len() })
+        }
+        Call::TunnelOpen { private, body } => {
+            let key = <XWing as hpke::Kem>::PrivateKey::from_bytes(&base64_decode(private).map_err(err)?).map_err(err)?;
+            let body = base64_decode(body).map_err(err)?;
+            let (enc, sealed) = body.split_at_checked(ENC).ok_or("too short")?;
+            let from = <XWing as hpke::Kem>::EncappedKey::from_bytes(enc).map_err(err)?;
+            let mut ctx = hpke::setup_receiver::<Channel, HkdfSha256, XWing>(&OpModeR::Base, &key, &from, TUNNEL).map_err(err)?;
+            let (text, mut secret) = (unpad(ctx.open(sealed, b"").map_err(err)?)?, [0u8; 32]);
+            ctx.export(b"secure-chat/answer/1", &mut secret).map_err(err)?;
+            json!({ "text": text, "answer": base64_encode([enc, &secret].concat()) })
+        }
+        Call::AnswerSeal { answer, nonce, n, last, text, min } => {
+            let (cipher, iv) = answer_cipher(&answer, &nonce, n)?;
+            let msg = pad(&text, min);
+            json!({ "body": base64_encode(cipher.encrypt(&iv.into(), Payload { msg: &msg, aad: final_mark(last) }).map_err(err)?) })
+        }
+        Call::AnswerOpen { answer, nonce, n, last, body } => {
+            let (cipher, iv) = answer_cipher(&answer, &nonce, n)?;
+            let msg = base64_decode(body).map_err(err)?;
+            json!({ "text": unpad(cipher.decrypt(&iv.into(), Payload { msg: &msg, aad: final_mark(last) }).map_err(err)?)? })
+        }
+        // One string of 0s and 1s per line.
+        Call::Qr { text } => {
+            let qr = qrcodegen::QrCode::encode_text(&text, qrcodegen::QrCodeEcc::Medium).map_err(err)?;
+            let line = |y| (0..qr.size()).map(|x| if qr.get_module(x, y) { '1' } else { '0' }).collect::<String>();
+            json!({ "lines": (0..qr.size()).map(line).collect::<Vec<_>>() })
         }
     })
 }
@@ -354,6 +461,67 @@ mod tests {
             assert_eq!(unpad(pad(t, 256)).unwrap(), t);
         }
         assert!(unpad(vec![0; 256]).is_err());
+    }
+
+    #[test]
+    fn tunnel() {
+        let k = call(json!({"tunnel_key":{}})).unwrap();
+        let seal = |text: &str| call(json!({"tunnel_seal":{"key":k["key"],"text":text,"min":1024}})).unwrap();
+        let open = |private: &Value, body: &Value| call(json!({"tunnel_open":{"private":private,"body":body}}));
+        let (a, b) = (seal("who is ben"), seal("who is ben"));
+        assert_ne!(a["body"], b["body"]);
+        assert_eq!(a["body"].as_str().unwrap().len(), seal("x")["body"].as_str().unwrap().len(), "length is hidden");
+        let got = open(&k["private"], &a["body"]).unwrap();
+        assert_eq!(got["text"], "who is ben");
+        assert_eq!(got["answer"], a["answer"]);
+        assert_ne!(a["answer"], b["answer"]);
+        assert!(open(&call(json!({"tunnel_key":{}})).unwrap()["private"], &a["body"]).is_err(), "another key");
+        // a change anywhere is refused: X25519 part, ML-KEM part, text, tag
+        let raw = base64_decode(a["body"].as_str().unwrap()).unwrap();
+        for i in [0, 500, 1088, 1119, 1120, raw.len() - 1] {
+            let mut bad = raw.clone();
+            bad[i] ^= 1;
+            assert!(open(&k["private"], &json!(base64_encode(bad))).is_err(), "byte {i}");
+        }
+        for n in [0, 1, 1119, 1120, 1130] {
+            assert!(open(&k["private"], &json!(base64_encode(&raw[..n]))).is_err());
+        }
+
+        // answers: in order, not cut short, not from another request
+        let nonce = base64_encode([7u8; 32]);
+        let part = |n: u64, last: bool, text: &str| call(json!({"answer_seal":{"answer":a["answer"],"nonce":nonce,"n":n,"last":last,"text":text,"min":256}})).unwrap()["body"].clone();
+        let read = |answer: &Value, nonce: &str, n: u64, last: bool, body: &Value| call(json!({"answer_open":{"answer":answer,"nonce":nonce,"n":n,"last":last,"body":body}}));
+        let (p0, p1) = (part(0, false, "one"), part(1, true, "two"));
+        assert_eq!(read(&a["answer"], &nonce, 0, false, &p0).unwrap()["text"], "one");
+        assert_eq!(read(&a["answer"], &nonce, 1, true, &p1).unwrap()["text"], "two");
+        assert_ne!(part(0, false, "one"), part(1, false, "one"));
+        assert!(read(&a["answer"], &nonce, 1, false, &p0).is_err(), "moved");
+        assert!(read(&a["answer"], &nonce, 0, true, &p0).is_err(), "cut short");
+        assert!(read(&b["answer"], &nonce, 0, false, &p0).is_err(), "another request");
+        assert!(read(&a["answer"], &base64_encode([8u8; 32]), 0, false, &p0).is_err(), "another answer");
+    }
+
+    #[test]
+    fn tunnel_key_needs_the_sites_signature() {
+        let site = Account::new();
+        let sig = site.sign(tunnel_key_text("n1", "k1")).to_base64();
+        let check = |ed: &str, nonce: &str, key: &str| call(json!({"tunnel_check":{"site":ed,"nonce":nonce,"key":key,"sig":sig}}));
+        let ed = site.ed25519_key().to_base64();
+        assert!(check(&ed, "n1", "k1").is_ok());
+        assert!(check(&ed, "n2", "k1").is_err(), "an old answer played back");
+        assert!(check(&ed, "n1", "k2").is_err(), "someone else's key");
+        assert!(check(&Account::new().ed25519_key().to_base64(), "n1", "k1").is_err(), "another site");
+    }
+
+    #[test]
+    fn passkey_lock() {
+        let (prf, other, key) = (base64_encode([1u8; 32]), base64_encode([2u8; 32]), base64_encode([3u8; 32]));
+        let locked = call(json!({"passkey_lock":{"prf":prf,"user":"bob","key":key}})).unwrap()["locked"].clone();
+        let unlock = |prf: &str, user: &str| call(json!({"passkey_unlock":{"prf":prf,"user":user,"locked":locked}}));
+        assert_eq!(unlock(&prf, "bob").unwrap()["key"], json!(key));
+        assert!(unlock(&other, "bob").is_err());
+        assert!(unlock(&prf, "eve").is_err(), "moved to another account");
+        assert!(call(json!({"passkey_lock":{"prf":"AAAA","user":"bob","key":key}})).is_err(), "too short");
     }
 
     #[test]

@@ -1,13 +1,14 @@
-// The chat server. No dependencies.
+// The chat server. No dependencies beyond the encryption file the page uses too.
 // Knows: usernames, public keys, locked accounts it can't open, and, while they wait, locked messages.
-// Writes to disk: the users and invites tables below. Never writes messages, addresses, times or who talks to whom.
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+// Writes to disk: the tables below. Never writes messages, addresses, sign-in times or who talks to whom.
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify } from 'node:crypto';
 import { chmodSync, readFileSync, readdirSync, rmSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
+import { loadCrypto } from './web/core.js';
 
-const { WEB = '8810', ADMIN = '8811', DB = ':memory:', ONION = '', SITE = '', OPEN = '' } = process.env; // OPEN=1 lets anyone make an account
+const { WEB = '8810', ADMIN = '8811', DB = ':memory:', ONION = '', SITE = '', OPEN = '', TURN = 10 * 60_000 } = process.env; // OPEN=1 lets anyone make an account. TURN is for the tests.
 const NAME = /^[a-z0-9](?:[a-z0-9-]{1,22}[a-z0-9])$/;
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const DAY = 86_400_000;
@@ -15,12 +16,19 @@ const WAIT = 7 * DAY, INVITE = 7 * DAY;
 const QUEUE_MAX = 500, QUEUE_BYTES = 8e6, SMALL = 128 * 1024, LARGE = 3e6;
 // Strangers can sign up, so nobody gets to fill the disk, the memory or someone else's queue.
 // ponytail: one shared limit on new accounts, so a nuisance can close open sign-up for an hour (invites still work). Proof of work is the next step if that happens.
-const NEW_PER_HOUR = 30, ACCOUNTS = 2000, FROM_ONE = 100, HELD = 100e6, SAVED_PER_HOUR = 400e6;
+const NEW_PER_HOUR = 30, ACCOUNTS = 2000, FROM_ONE = 100, HELD = 100e6, SAVED_PER_HOUR = 400e6, LOADING = 60e6;
+const PASSKEYS = 10, MISSES = 20, WRONG_CODES = 100, RECENT = 10 * 60_000;
+// Passkeys belong to one web address. Without one (a socket and no SITE) there are none.
+const HOME = SITE || (/^\d+$/.test(WEB) ? `http://localhost:${WEB}` : '');
 
 const db = new DatabaseSync(DB);
 db.exec(`PRAGMA secure_delete = ON; PRAGMA synchronous = FULL; PRAGMA journal_mode = DELETE;
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, login TEXT NOT NULL, id TEXT NOT NULL, fallback TEXT NOT NULL, vault TEXT NOT NULL, tag TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID;`);
+CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sessions(name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS codes(name TEXT PRIMARY KEY, secret TEXT NOT NULL, recovery TEXT NOT NULL, wrong INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS passkeys(id TEXT PRIMARY KEY, name TEXT NOT NULL, spki TEXT NOT NULL, locked TEXT NOT NULL, uses INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS site(key TEXT NOT NULL);`);
 const q = {
   user: db.prepare('SELECT * FROM users WHERE name = ?'),
   count: db.prepare('SELECT count(*) AS n FROM users'),
@@ -32,17 +40,44 @@ const q = {
   addInvite: db.prepare('INSERT INTO invites VALUES (?, ?)'),
   useInvite: db.prepare('DELETE FROM invites WHERE hash = ? AND until > ?'),
   oldInvites: db.prepare('DELETE FROM invites WHERE until <= ?'),
+  session: db.prepare('SELECT name FROM sessions WHERE hash = ?'),
+  setSession: db.prepare('INSERT OR REPLACE INTO sessions VALUES (?, ?)'),
+  code: db.prepare('SELECT * FROM codes WHERE name = ?'),
+  setCode: db.prepare('INSERT OR REPLACE INTO codes VALUES (?, ?, ?, 0)'),
+  wrongCode: db.prepare('UPDATE codes SET wrong = wrong + 1 WHERE name = ?'),
+  rightCode: db.prepare('UPDATE codes SET wrong = 0 WHERE name = ? AND wrong > 0'),
+  passkey: db.prepare('SELECT * FROM passkeys WHERE id = ?'),
+  passkeys: db.prepare('SELECT id FROM passkeys WHERE name = ? ORDER BY id'),
+  addPasskey: db.prepare('INSERT INTO passkeys VALUES (?, ?, ?, ?, ?)'),
+  usedPasskey: db.prepare('UPDATE passkeys SET uses = ? WHERE id = ?'),
+  delPasskey: db.prepare('DELETE FROM passkeys WHERE id = ? AND name = ?'),
+  delSession: db.prepare('DELETE FROM sessions WHERE name = ?'),
+  delCode: db.prepare('DELETE FROM codes WHERE name = ?'),
+  delPasskeys: db.prepare('DELETE FROM passkeys WHERE name = ?'),
 };
 
-// Memory only. A restart empties these; pages sign in again and resend anything undelivered.
-const tokens = new Map();   // token -> name
-const streams = new Map();  // name -> open response
+// The site's own key. Its public half is in the page, which then only talks to a server that can sign with it.
+let pem = db.prepare('SELECT key FROM site').get()?.key;
+if (!pem) {
+  pem = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+  db.prepare('INSERT INTO site VALUES (?)').run(pem);
+}
+const siteKey = createPrivateKey(pem), sitePublic = Buffer.from(createPublicKey(siteKey).export({ format: 'jwk' }).x, 'base64url').toString('base64').replace(/=+$/, '');
+
+// Memory only. A restart empties these; pages reconnect and resend anything undelivered.
+const streams = new Map();  // name -> { send, end } for the page that's open
+const proved = new Map();   // name -> when they last signed in, for changes that ask for that
+const waits = new Map();    // name -> when the next 2FA code may be tried
+const steps = new Map();    // name -> the last code used, so it can't be used twice
+const challenges = new Map(); // random value a passkey has to sign -> when it runs out
+const misses = new Map();     // name -> wrong sign-ins this hour. Names nobody has count too, so it gives nothing away.
 const queues = new Map();   // name -> [{ id, from, kind, body, at }]
 const otks = new Map();     // name -> [{ key, sig }]
 const spent = new Set();    // names whose fallback key has been handed out
 const saved = new Map();    // name -> bytes saved this hour
 let held = 0;               // size of everything in queues
 let made = 0;               // accounts made without an invite this hour
+let loading = 0;            // size of everything being received
 
 const weigh = list => list.reduce((n, m) => n + m.body.length + 300, 0);
 function setQueue(who, list) {
@@ -53,6 +88,7 @@ function setQueue(who, list) {
 class Refuse extends Error { constructor(status, code) { super(code); this.status = status; } }
 const need = (ok, status = 400, code = 'bad') => { if (!ok) throw new Refuse(status, code); };
 const sha = s => createHash('sha256').update(s).digest('base64url');
+const same = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const b64 = (v, max) => { need(typeof v === 'string' && v.length <= max && B64.test(v)); return v; };
 const key = k => ({ key: b64(k?.key, 44), sig: b64(k?.sig, 88) });
 const name = v => { need(typeof v === 'string' && NAME.test(v), 400, 'name'); return v; };
@@ -60,26 +96,86 @@ const list = (v, max) => { need(v === undefined || (Array.isArray(v) && v.length
 const find = who => { const u = q.user.get(name(who)); need(u, 404, 'nobody'); return u; };
 
 function signIn(who) {
-  for (const [t, n] of tokens) if (n === who) tokens.delete(t);
   push(who, { elsewhere: true });
   streams.get(who)?.end();
-  streams.delete(who);
   const token = randomBytes(32).toString('base64url');
-  tokens.set(token, who);
+  q.setSession.run(who, sha(token)); // one at a time: this ends any other
+  proved.set(who, Date.now());
   return token;
 }
-function push(who, event) { streams.get(who)?.write(`data: ${JSON.stringify(event)}\n\n`); }
+function push(who, event) { streams.get(who)?.send(event); }
 const letter = ({ at, ...m }) => ({ message: m });
+const keysLeft = who => ({ otks: otks.get(who)?.length ?? 0, fallback: spent.has(who) });
 
 function remove(who) {
-  const gone = q.delUser.run(who).changes > 0;
-  for (const [t, n] of tokens) if (n === who) tokens.delete(t);
+  push(who, { removed: true });
   streams.get(who)?.end();
+  const gone = q.delUser.run(who).changes > 0;
+  for (const del of [q.delSession, q.delCode, q.delPasskeys]) del.run(who);
   setQueue(who, []);
-  for (const m of [streams, otks]) m.delete(who);
+  for (const m of [otks, proved, waits, steps]) m.delete(who);
   for (const [to, queue] of queues) setQueue(to, queue.filter(m => m.from !== who));
   spent.delete(who);
   return gone;
+}
+
+// ---- 2FA: the six digits an authenticator app shows (RFC 6238) ----
+const digits = (secret, step) => {
+  const at = Buffer.alloc(8); at.writeBigUInt64BE(BigInt(step));
+  const h = createHmac('sha1', Buffer.from(secret, 'base64')).update(at).digest();
+  return String((h.readUInt32BE(h[19] & 15) & 0x7fffffff) % 1e6).padStart(6, '0');
+};
+// The step a code belongs to, allowing for a clock half a minute out. Never one that has been used, or one before it.
+function stepOf(who, secret, code) {
+  const now = Math.floor(Date.now() / 30_000);
+  return [now, now - 1, now + 1].find(n => n > (steps.get(who) ?? 0) && same(digits(secret, n), code));
+}
+// Only reached with the right passphrase. Returns true if a recovery code was used, which turns 2FA off.
+function secondStep(who, given) {
+  const c = q.code.get(who);
+  if (!c) return false;
+  need(given, 403, 'code');
+  need(typeof given === 'string' && given.length < 100);
+  const code = given.toUpperCase().replace(/[\s-]/g, '');
+  // 120 random bits, so there's nothing to gain from limiting guesses, and someone guessing digits can't block it.
+  if (same(sha(code), c.recovery)) { q.delCode.run(who); return true; }
+  need(c.wrong < WRONG_CODES, 403, 'codes-off');
+  need(Date.now() >= (waits.get(who) ?? 0), 429, 'wait');
+  const step = /^\d{6}$/.test(code) ? stepOf(who, c.secret, code) : undefined;
+  if (step === undefined) {
+    q.wrongCode.run(who);
+    // Five free mistakes, then half a minute, doubling up to an hour.
+    if (c.wrong >= 4) waits.set(who, Date.now() + Math.min(30_000 * 2 ** (c.wrong - 4), 3_600_000));
+    throw new Refuse(403, 'wrong-code');
+  }
+  steps.set(who, step); waits.delete(who); q.rightCode.run(who);
+  return false;
+}
+
+// ---- passkeys: the checks in WebAuthn level 3, section 7.2 ----
+const ID = /^[\w-]{1,1364}$/;
+function checkPasskey(b, spki, uses) {
+  const bad = ok => need(ok, 401, 'passkey');
+  const [data, auth, sig] = [b.data, b.auth, b.sig].map(v => Buffer.from(b64(v, 4000), 'base64'));
+  let d; try { d = JSON.parse(data); } catch {}
+  bad(d?.type === 'webauthn.get' && d.origin === HOME && !d.crossOrigin && d.topOrigin === undefined);
+  const until = challenges.get(d.challenge);
+  challenges.delete(d.challenge); // each works once
+  bad(until > Date.now());
+  bad(auth.length >= 37 && auth.subarray(0, 32).equals(createHash('sha256').update(new URL(HOME).hostname).digest()));
+  const flags = auth[32];
+  bad((flags & 5) === 5); // someone was there, and the device checked who (fingerprint, face or PIN)
+  bad(flags & 8 || !(flags & 16));
+  let ok = false;
+  try {
+    const key = createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' }), { asymmetricKeyType: type, asymmetricKeyDetails: more } = key;
+    const known = type === 'ed25519' || (type === 'ec' && more.namedCurve === 'prime256v1') || (type === 'rsa' && more.modulusLength >= 2048 && more.modulusLength <= 4096);
+    ok = known && verify(type === 'ed25519' ? null : 'sha256', Buffer.concat([auth, createHash('sha256').update(data).digest()]), key, sig);
+  } catch {}
+  bad(ok);
+  const count = auth.readUInt32BE(33);
+  bad((!count && !uses) || count > uses); // a security key counts its uses: going backwards means there are two of it
+  return count;
 }
 
 const open = {
@@ -102,13 +198,40 @@ const open = {
     otks.set(who, first);
     return { token: signIn(who) };
   },
+  // ponytail: with no addresses to go by, the limit is per username, so someone can lock a name out for an hour (passkeys still work).
   login(b) {
-    const u = q.user.get(name(b.user));
+    const who = name(b.user), missed = misses.get(who) ?? 0;
+    need(missed < MISSES, 429, 'slow');
+    const u = q.user.get(who);
     const given = Buffer.from(sha(b64(b.login, 44))), wanted = Buffer.from(u?.login ?? sha('nobody'));
-    need(timingSafeEqual(given, wanted) && u, 401, 'login');
-    return { token: signIn(u.name), vault: u.vault, tag: u.tag, otks: otks.get(u.name)?.length ?? 0, fallback: spent.has(u.name) };
+    if (!(timingSafeEqual(given, wanted) && u)) {
+      if (misses.size >= 10_000) misses.delete(misses.keys().next().value);
+      misses.set(who, missed + 1);
+      throw new Refuse(401, 'login');
+    }
+    misses.delete(who);
+    const recovered = secondStep(u.name, b.code);
+    return { token: signIn(u.name), vault: u.vault, tag: u.tag, recovered };
+  },
+  challenge() {
+    need(HOME);
+    if (challenges.size >= 10_000) challenges.delete(challenges.keys().next().value);
+    const challenge = randomBytes(32).toString('base64url');
+    challenges.set(challenge, Date.now() + 5 * 60_000);
+    return { challenge };
+  },
+  // The passkey names its account by itself. It counts as both steps: having the device, and unlocking it.
+  passkey(b) {
+    need(typeof b.id === 'string' && ID.test(b.id));
+    const k = q.passkey.get(b.id);
+    need(k, 401, 'passkey');
+    const uses = checkPasskey(b, k.spki, k.uses), u = q.user.get(k.name);
+    if (uses) q.usedPasskey.run(uses, k.id);
+    return { user: u.name, locked: k.locked, token: signIn(u.name), vault: u.vault, tag: u.tag };
   },
 };
+// Someone who finds a page left open can read it, but can't give themselves a way back in.
+const recent = me => need(Date.now() - (proved.get(me) ?? 0) < RECENT, 403, 'again');
 const signedIn = {
   who: (b) => ({ id: JSON.parse(find(b.user).id) }),
   claim(b) {
@@ -155,7 +278,29 @@ const signedIn = {
     }
     return { sent };
   },
-  logout(_, me, token) { tokens.delete(token); streams.get(me)?.end(); streams.delete(me); return {}; },
+  security: (_, me) => ({ codes: !!q.code.get(me), passkeys: q.passkeys.all(me).map(k => k.id) }),
+  codesOn(b, me) {
+    recent(me);
+    need(!q.code.get(me));
+    const secret = b64(b.secret, 28), step = typeof b.code === 'string' ? stepOf(me, secret, b.code.replace(/\s/g, '')) : undefined;
+    need(Buffer.from(secret, 'base64').length === 20 && typeof b.recovery === 'string' && /^[A-Z2-7]{24}$/.test(b.recovery));
+    need(step !== undefined, 403, 'wrong-code');
+    steps.set(me, step);
+    q.setCode.run(me, secret, sha(b.recovery));
+    return {};
+  },
+  codesOff(_, me) { recent(me); q.delCode.run(me); return {}; },
+  // Proves the new passkey works, with the same check a sign-in gets, before keeping it.
+  passkeyAdd(b, me) {
+    recent(me);
+    need(typeof b.id === 'string' && ID.test(b.id) && !q.passkey.get(b.id));
+    need(q.passkeys.all(me).length < PASSKEYS, 403, 'passkeys-full');
+    const spki = b64(b.spki, 1000), locked = b64(b.locked, 200);
+    q.addPasskey.run(b.id, me, spki, locked, checkPasskey(b, spki, 0));
+    return {};
+  },
+  passkeyRemove(b, me) { recent(me); need(typeof b.id === 'string'); q.delPasskey.run(b.id, me); return {}; },
+  logout(_, me) { q.delSession.run(me); proved.delete(me); streams.get(me)?.end(); return {}; },
   leave(_, me) { remove(me); return {}; },
 };
 
@@ -177,15 +322,45 @@ const files = new Map(readdirSync(new URL('./web/', import.meta.url)).map(f => {
   const type = typeOf(f);
   let raw = load(f);
   // Firefox switches a page's images to https, which an onion address doesn't have. Built in, they always show.
-  if (f === 'index.html') raw = Buffer.from(raw.toString().replace('<body>', OPEN ? '<body data-open>' : '<body>').replace(/src="\/([\w-]+\.(?:webp|svg))"/g, (_, i) => `src="data:${typeOf(i)};base64,${load(i).toString('base64')}"`));
+  if (f === 'index.html') raw = Buffer.from(raw.toString().replace('<body>', `<body data-key="${sitePublic}" data-home="${HOME}"${OPEN && ' data-open'}>`).replace(/src="\/([\w-]+\.(?:webp|svg))"/g, (_, i) => `src="data:${typeOf(i)};base64,${load(i).toString('base64')}"`));
   return [f === 'index.html' ? '/' : `/${f}`, { type, raw, gz: /html|text|javascript|wasm|svg/.test(type) && gzipSync(raw, { level: 9 }) }];
 }));
 
 async function read(req, max) {
   const parts = [];
   let size = 0;
-  for await (const p of req) { need((size += p.length) <= max, 413, 'big'); parts.push(p); }
-  try { const b = JSON.parse(Buffer.concat(parts)); need(b && typeof b === 'object'); return b; } catch { throw new Refuse(400, 'bad'); }
+  try {
+    for await (const p of req) {
+      size += p.length; loading += p.length;
+      need(size <= max, 413, 'big');
+      need(size <= SMALL || loading <= LOADING, 503, 'slow');
+      parts.push(p);
+    }
+    return Buffer.concat(parts);
+  } finally { loading -= size; }
+}
+
+// ---- the tunnel ----
+// Everything the page asks, and every answer, is locked a second time between the page and here. A proxy that takes HTTPS
+// off on the way (Cloudflare) sees that something was sent and how big, not what, by whom or to whom.
+// The keys live in memory for 20 minutes at most, so a recording of the traffic can't be opened later, even with this computer.
+const fresh = await loadCrypto(load('crypto.wasm'));
+let crypt = await fresh(), tunnels = [];
+const turn = () => { tunnels = [{ ...crypt('tunnel_key', {}), seen: new Set() }, ...tunnels].slice(0, 2); };
+turn();
+function openRequest(sealed) {
+  const body = sealed.toString('base64'), id = sealed.toString('latin1', 0, 32);
+  for (const t of tunnels) {
+    let r;
+    try { r = crypt('tunnel_open', { private: t.private, body }); } catch (e) { if (e instanceof WebAssembly.RuntimeError) throw e; continue; }
+    if (t.seen.has(id)) break; // the same request twice is someone playing it back
+    t.seen.add(id);
+    if (t.seen.size > 200_000) turn();
+    let ask; try { ask = JSON.parse(r.text); } catch {}
+    need(ask && typeof ask.call === 'string' && ask.body && typeof ask.body === 'object');
+    return { ...ask, answer: r.answer };
+  }
+  throw new Refuse(409, 'key');
 }
 
 const web = createServer({ requestTimeout: 120_000, headersTimeout: 20_000, maxHeaderSize: 8192 }, async (req, res) => {
@@ -207,27 +382,43 @@ const web = createServer({ requestTimeout: 120_000, headersTimeout: 20_000, maxH
       res.writeHead(200, { 'content-type': f.type, vary: 'accept-encoding' });
       return res.end(req.method === 'HEAD' ? undefined : gz ? f.gz : f.raw);
     }
-    const call = path.slice(5);
-    if (req.method === 'POST' && Object.hasOwn(open, call)) return json(200, open[call](await read(req, SMALL)));
-
-    const token = /^Bearer ([\w-]{43})$/.exec(req.headers.authorization ?? '')?.[1];
-    const me = tokens.get(token);
-    need(me, 401, 'token');
-    if (req.method === 'GET' && call === 'stream') {
+    need(req.method === 'POST', 404, 'nothing here');
+    if (path === '/api/key') {
+      const nonce = b64((await read(req, 64)).toString(), 44), { key } = tunnels[0];
+      return json(200, { key, sig: sign(null, `secure-chat/tunnel-key/1|${nonce}|${key}`, siteKey).toString('base64') });
+    }
+    need(path === '/api/ask', 404, 'nothing here');
+    const { call, token, body, answer } = openRequest(await read(req, LARGE + SMALL * 4));
+    const nonce = randomBytes(32).toString('base64');
+    const reply = (status, out) => {
+      const sealed = crypt('answer_seal', { answer, nonce, n: 0, last: true, text: JSON.stringify({ status, out }), min: 2048 }).body;
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.concat([Buffer.from(nonce, 'base64'), Buffer.from(sealed, 'base64')]));
+    };
+    try {
+      if (Object.hasOwn(open, call)) return reply(200, open[call](body));
+      const me = typeof token === 'string' ? q.session.get(sha(token))?.name : undefined;
+      need(me, 401, 'token');
+      if (call !== 'stream') { need(Object.hasOwn(signedIn, call), 404, 'nothing here'); return reply(200, signedIn[call](body, me)); }
       streams.get(me)?.end();
       // Labelled as an event stream so proxies pass each line on at once.
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      streams.set(me, res);
-      res.on('close', () => { if (streams.get(me) === res) streams.delete(me); });
-      res.write(':\n\n');
-      for (const m of queues.get(me) ?? []) push(me, letter(m));
-      return;
+      res.write(`data: ${nonce}\n\n`);
+      let n = 0;
+      const page = {
+        send(event) { res.write(`data: ${crypt('answer_seal', { answer, nonce, n: n++, last: false, text: JSON.stringify(event), min: 2048 }).body}\n\n`); },
+        end() { if (streams.get(me) === page) streams.delete(me); res.end(); },
+      };
+      streams.set(me, page);
+      res.on('close', page.end);
+      page.send({ ready: keysLeft(me) });
+      for (const m of queues.get(me) ?? []) page.send(letter(m));
+    } catch (e) {
+      if (!(e instanceof Refuse)) throw e;
+      reply(e.status, { error: e.message });
     }
-    need(req.method === 'POST' && Object.hasOwn(signedIn, call), 404, 'nothing here');
-    const body = await read(req, call === 'sync' ? LARGE + SMALL * 4 : SMALL);
-    need(tokens.get(token) === me, 401, 'token'); // may have signed in elsewhere while this was arriving
-    json(200, signedIn[call](body, me, token));
   } catch (e) {
+    if (e instanceof WebAssembly.RuntimeError) crypt = await fresh();
     if (res.headersSent) return res.destroy();
     if (!(e instanceof Refuse)) return json(500, { error: 'server' });
     if (e.status === 413) res.setHeader('connection', 'close');
@@ -255,13 +446,20 @@ function tidy() {
   const now = Date.now();
   q.oldInvites.run(now);
   for (const [who, queue] of queues) setQueue(who, queue.filter(m => now - m.at < WAIT));
+  for (const [c, until] of challenges) if (until < now) challenges.delete(c);
+  for (const [who, step] of steps) if (step * 30_000 < now - 90_000) steps.delete(who);
+  for (const [who, at] of proved) if (now - at > RECENT) proved.delete(who);
+  for (const [who, until] of waits) if (until < now) waits.delete(who);
   // Touch the file on a fixed beat, so its date never shows when someone last used the chat.
   if (DB !== ':memory:') utimesSync(DB, 0, 0);
 }
 tidy();
 setInterval(tidy, 5 * 60_000).unref();
+// Open pages reconnect at the same time, so the keys behind their old connections go too.
+setInterval(() => { turn(); for (const s of streams.values()) { s.send({ again: true }); s.end(); } }, Number(TURN)).unref();
 setInterval(() => { made = 0; saved.clear(); }, 3_600_000).unref();
-setInterval(() => { for (const s of streams.values()) s.write(':\n\n'); }, 20_000).unref();
+// The same size as a short message, so the two look alike.
+setInterval(() => { for (const s of streams.values()) s.send({}); }, 20_000).unref();
 
 const listen = (server, at, mode) => {
   if (/^\d+$/.test(at)) return server.listen(Number(at), '127.0.0.1');
